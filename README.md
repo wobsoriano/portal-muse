@@ -1,7 +1,13 @@
 # Muse for Portal
 
-Meta's Muse on a Meta Portal (first generation, Android 9), as a sideloaded Android app. No root:
+Meta's Muse on a Meta Portal running Android 9 or Android 10, as a sideloaded Android app. No root:
 Portal's bootloader stays locked, and Meta's own ADB support is all it needs.
+
+The Android 9 first-generation Portal uses its existing direct GATT transport. Android 10 uses
+the public Bluetooth GATT and advertising APIs. Phone pairing, an online Muse session and a
+spoken question with an on-screen reply were verified on a Portal+ (device `cipher`, API 29).
+Hands-free wake-word listening on Android 10 and other Android 10 Portal models still need
+device testing.
 
 ### Screenshots
 
