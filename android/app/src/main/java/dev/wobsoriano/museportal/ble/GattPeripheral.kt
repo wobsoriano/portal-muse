@@ -13,21 +13,22 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.IBinder
 import android.os.ParcelUuid
 import android.util.Log
 import dev.wobsoriano.muse.core.BleEvents
 import dev.wobsoriano.muse.core.BlePeripheral
 import dev.wobsoriano.muse.pairing.Advertisement
 import dev.wobsoriano.museportal.ble.gatt.DirectGatt
+import dev.wobsoriano.museportal.ble.gatt.GattLink
+import dev.wobsoriano.museportal.ble.gatt.connectGatt
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 /**
  * The BLE side of gadget pairing: a GATT server with RX and TX and a connectable advertisement, as
- * an [Advertisement] describes. It goes through [DirectGatt] because the Portal never gives apps
- * GATT the usual way. Everything runs on one handler thread; [events] hears what happened on the
- * link, for the pairing Controller.
+ * an [Advertisement] describes. Android 9 uses the Portal-specific direct GATT service, while
+ * Android 10 uses the public Bluetooth APIs. Everything runs on one handler thread; [events]
+ * hears what happened on the link, for the pairing Controller.
  */
 @SuppressLint("MissingPermission")
 class GattPeripheral(private val context: Context, private val events: BleEvents) : BlePeripheral {
@@ -35,7 +36,7 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
   private val handler = Handler(thread.looper)
   private val adapter: BluetoothAdapter? = context.getSystemService(BluetoothManager::class.java)?.adapter
 
-  private var gatt: DirectGatt? = null
+  private var gatt: GattLink? = null
   private var serverIf = -1
   private var rxHandle = -1
   private var txHandle = -1
@@ -44,7 +45,6 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
   private var cccdValue = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
   private var central: String? = null
   private var mtu = 0
-  private var advertising: IBinder? = null
   private var originalName: String? = null
   private val prepared = ByteArrayOutputStream()
   // A newer advertise or unadvertise cancels the steps still waiting from an older one.
@@ -82,7 +82,9 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
   private fun start(spec: Advertisement) {
     teardown()
     val mySession = ++session
-    if (Build.VERSION.SDK_INT != Build.VERSION_CODES.P) return fail("pairing needs Android 9")
+    if (Build.VERSION.SDK_INT !in Build.VERSION_CODES.P..Build.VERSION_CODES.Q) {
+      return fail("pairing needs Android 9 or Android 10")
+    }
     val adapter = adapter ?: return fail("no Bluetooth adapter")
     if (!adapter.isEnabled) {
       Log.i(TAG, "enabling Bluetooth")
@@ -94,7 +96,9 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
   }
 
   private fun openServer(mySession: Int, spec: Advertisement) {
-    val gatt = DirectGatt.connect(context) ?: return fail("could not reach the Bluetooth GATT service")
+    val gatt = runCatching { connectGatt(context) }
+        .onFailure { Log.w(TAG, "could not reach the Bluetooth GATT service", it) }
+        .getOrNull() ?: return fail("could not reach the Bluetooth GATT service")
     if (mySession != session) return gatt.close()
     this.gatt = gatt
     val rx = UUID.fromString(spec.rx)
@@ -125,7 +129,7 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
                 status != BluetoothGatt.GATT_SUCCESS -> fail("could not open the GATT server ($status)")
                 else -> {
                   this@GattPeripheral.serverIf = serverIf
-                  gatt.addService(serverIf, service)
+                  if (!gatt.addService(serverIf, service)) fail("could not add the GATT service")
                 }
               }
             }
@@ -231,7 +235,8 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
             }
           }
         }
-    gatt.registerServer(UUID.randomUUID(), DirectGatt.serverCallback(events))
+    runCatching { gatt.registerServer(events) }
+        .onFailure { fail("could not open the GATT server: ${it.message}") }
   }
 
   // The scan response can only carry the adapter's own name, so the adapter is renamed while
@@ -267,23 +272,21 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
             .build()
     val scanResponse = AdvertiseData.Builder().setIncludeDeviceName(true).build()
     val callback =
-        DirectGatt.advertisingCallback(
-            object : DirectGatt.AdvertisingEvents {
-              override fun onStarted(advertiserId: Int, txPower: Int, status: Int) {
-                handler.post {
-                  if (mySession != session) return@post
-                  if (status == 0) {
-                    Log.i(TAG, "advertising as ${spec.name}")
-                    events.advertising(true)
-                  } else {
-                    advertising = null
-                    fail("advertising failed: ${advertiseError(status)}")
-                  }
-                }
+        object : DirectGatt.AdvertisingEvents {
+          override fun onStarted(advertiserId: Int, txPower: Int, status: Int) {
+            handler.post {
+              if (mySession != session) return@post
+              if (status == 0) {
+                Log.i(TAG, "advertising as ${spec.name}")
+                events.advertising(true)
+              } else {
+                fail("advertising failed: ${advertiseError(status)}")
               }
-            })
-    advertising = callback
-    gatt.startAdvertisingSet(parameters, data, scanResponse, callback)
+            }
+          }
+        }
+    runCatching { gatt.startAdvertisingSet(parameters, data, scanResponse, callback) }
+        .onFailure { fail("could not start Bluetooth advertising: ${it.message}") }
   }
 
   private fun respond(address: String, requestId: Int, status: Int, offset: Int, value: ByteArray?) {
@@ -301,13 +304,12 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
     session++
     queue.clear()
     gatt?.let { gatt ->
-      advertising?.let { cb -> runCatching { gatt.stopAdvertisingSet(cb) } }
+      runCatching { gatt.stopAdvertisingSet() }
       central?.let { address -> runCatching { gatt.serverDisconnect(serverIf, address) } }
       if (serverIf >= 0) runCatching { gatt.unregisterServer(serverIf) }
       gatt.close()
     }
     gatt = null
-    advertising = null
     central = null
     serverIf = -1
     rxHandle = -1
@@ -345,7 +347,7 @@ class GattPeripheral(private val context: Context, private val events: BleEvents
     txValue = packet
     return runCatching { gatt.sendNotification(serverIf, address, txHandle, false, packet) }
         .onFailure { Log.w(TAG, "notification of a ${packet.size} byte packet failed", it) }
-        .isSuccess
+        .getOrDefault(false)
   }
 
   companion object {
